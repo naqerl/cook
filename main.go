@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	_ "embed"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -17,7 +19,52 @@ import (
 	"golang.org/x/term"
 )
 
+//go:embed errorRegexps.json
+var errorRegexps []byte
+
 var fzfAvailable bool
+
+// ErrorRegexp represents a single error pattern with its capture group positions
+type ErrorRegexp struct {
+	Title   string  `json:"title"`
+	Regexp  *Regexp `json:"regexp"`
+	Path    int     `json:"path"`
+	Line    int     `json:"line"`
+	Col     int     `json:"col"`
+	Message int     `json:"message"`
+}
+
+type Regexp struct {
+	*regexp.Regexp
+}
+
+// UnmarshalText unmarshals json into a regexp.Regexp
+func (r *Regexp) UnmarshalText(b []byte) error {
+	regex, err := regexp.Compile(string(b))
+	if err != nil {
+		return err
+	}
+
+	r.Regexp = regex
+
+	return nil
+}
+
+// MarshalText marshals regexp.Regexp as string
+func (r *Regexp) MarshalText() ([]byte, error) {
+	if r.Regexp != nil {
+		return []byte(r.Regexp.String()), nil
+	}
+
+	return nil, nil
+}
+
+// ProcessResult holds the command and a reader for its output
+type ProcessResult struct {
+	Cmd    *exec.Cmd
+	Output io.Reader
+	Defer  func()
+}
 
 // init function checks if fzf is installed and sets the fzfAvailable flag.
 func init() {
@@ -31,6 +78,12 @@ func init() {
 }
 
 func main() {
+	var regexps []ErrorRegexp
+	if err := json.Unmarshal(errorRegexps, &regexps); err != nil {
+		log.Fatalf("could not unmarshal error regexps")
+	}
+	slog.Info("regexps to be used", "amount", len(regexps), "value", regexps)
+
 	makefiles, err := FindMakefiles()
 	if err != nil {
 		log.Fatalf("failed to find Makefiles")
@@ -57,19 +110,29 @@ func main() {
 	}
 	slog.Info("selected target", "value", target)
 
-	Execute("make", target)
+	result, err := Execute("make", target)
+	if err != nil {
+		log.Fatalf("could not execute command: %v", err)
+	}
+	defer result.Defer()
+
+	// Monitor output for error patterns
+	go MonitorForErrors(result.Output, regexps)
+
+	// Wait for the command to finish
+	result.Cmd.Wait()
 }
 
-func Execute(program string, args ...string) error {
+// Execute starts a command with a PTY and returns the command object and output reader.
+func Execute(program string, args ...string) (*ProcessResult, error) {
 	cmd := exec.Command(program, args...)
 
 	// Start the command with a PTY
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to start PTY: %v\n", err)
-		os.Exit(1)
+		return nil, err
 	}
-	defer ptmx.Close()
 
 	// Handle terminal resize signals
 	ch := make(chan os.Signal, 1)
@@ -87,20 +150,84 @@ func Execute(program string, args ...string) error {
 	oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to set raw mode: %v\n", err)
-		os.Exit(1)
+		return nil, err
 	}
-	defer term.Restore(int(os.Stdin.Fd()), oldState)
 
 	// Copy stdin to PTY and PTY to stdout
 	go func() {
 		io.Copy(ptmx, os.Stdin)
 	}()
-	io.Copy(os.Stdout, ptmx)
+	
+	// Create a tee reader for monitoring
+	teeReader := io.TeeReader(ptmx, os.Stdout)
 
-	// Wait for command to finish
-	cmd.Wait()
+	defer_func := func() {
+		// Wait for command to finish
+		cmd.Wait()
+		
+		term.Restore(int(os.Stdin.Fd()), oldState)
+		ptmx.Close()
+	}
 
-	return nil
+	return &ProcessResult{
+		Cmd:    cmd,
+		Output: teeReader,
+		Defer:  defer_func,
+	}, nil
+}
+
+// MonitorForErrors reads lines from the reader and checks them against error patterns
+func MonitorForErrors(reader io.Reader, regexps []ErrorRegexp) {
+	scanner := bufio.NewScanner(reader)
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		checkLineForErrors(line, regexps)
+	}
+
+	if err := scanner.Err(); err != nil && err != io.EOF {
+		if !strings.Contains(err.Error(), "input/output error") {
+			slog.Error("error reading output", "error", err)
+		}
+	}
+}
+
+// checkLineForErrors checks a single line against all error patterns
+func checkLineForErrors(line string, regexps []ErrorRegexp) {
+	for _, errRegex := range regexps {
+		if matches := errRegex.Regexp.FindStringSubmatch(line); matches != nil {
+			logError(errRegex, matches)
+		}
+	}
+}
+
+// logError logs the matched error with extracted information
+func logError(errRegex ErrorRegexp, matches []string) {
+	attrs := []any{
+		"pattern", errRegex.Title,
+	}
+
+	// Extract path if specified
+	if errRegex.Path > 0 && errRegex.Path < len(matches) {
+		attrs = append(attrs, "path", matches[errRegex.Path])
+	}
+
+	// Extract line number if specified
+	if errRegex.Line > 0 && errRegex.Line < len(matches) {
+		attrs = append(attrs, "line", matches[errRegex.Line])
+	}
+
+	// Extract column if specified
+	if errRegex.Col > 0 && errRegex.Col < len(matches) {
+		attrs = append(attrs, "col", matches[errRegex.Col])
+	}
+
+	// Extract message if specified
+	if errRegex.Message > 0 && errRegex.Message < len(matches) {
+		attrs = append(attrs, "message", matches[errRegex.Message])
+	}
+
+	slog.Info("error pattern detected", attrs...)
 }
 
 func FindMakefiles() ([]string, error) {

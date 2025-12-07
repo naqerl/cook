@@ -1,0 +1,10 @@
+[
+	{
+		"title": "go vet",
+		"regexp": "^vet: (.*?):(\\d+):(\\d+): (.*)$",
+		"path": 1,
+		"line": 2,
+		"col": 3,
+		"message": 4
+	}
+]
