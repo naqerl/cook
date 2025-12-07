@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"flag"
 
 	"github.com/creack/pty"
 	"golang.org/x/term"
@@ -103,6 +104,11 @@ func init() {
 // ============================================================================
 
 func main() {
+	var logLevel string
+	flag.StringVar(&logLevel, "log", "warn", "set the logging level: debug, info, warn, error")
+	flag.Parse()
+	setLogger(logLevel)
+
 	regexps, err := loadErrorRegexps()
 	if err != nil {
 		log.Fatalf("failed to load error regexps: %v", err)
@@ -500,3 +506,25 @@ func selectUsingInput(options []string) (string, error) {
 
 	return options[choice-1], nil
 }
+
+// setLogger configures the logger based on the log level
+func setLogger(level string) {
+	var levelMap = map[string]slog.Level{
+		"debug": slog.LevelDebug,
+		"info":  slog.LevelInfo,
+		"warn":  slog.LevelWarn,
+		"error": slog.LevelError,
+	}
+
+	// Default to warning level if an invalid level is given
+	if _, exists := levelMap[level]; !exists {
+		level = "warn"
+	}
+
+	// Set the logger's level
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: levelMap[level],
+	}))
+	slog.SetDefault(logger)
+}
+
