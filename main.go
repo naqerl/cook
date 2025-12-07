@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -71,6 +72,21 @@ type ProcessResult struct {
 	Defer  func()
 }
 
+// PrefixedTarget represents a target with its Makefile location
+type PrefixedTarget struct {
+	Prefix string // e.g., "/", "backend/", "frontend/"
+	Target string // e.g., "build", "test"
+	Path   string // Full path to the Makefile
+}
+
+// Display returns the formatted target for display (e.g., "backend/build")
+func (pt PrefixedTarget) Display() string {
+	if pt.Prefix == "/" {
+		return pt.Target
+	}
+	return pt.Prefix + pt.Target
+}
+
 // ============================================================================
 // Initialization
 // ============================================================================
@@ -92,22 +108,22 @@ func main() {
 		log.Fatalf("failed to load error regexps: %v", err)
 	}
 
-	makefilePath, err := findMakefile()
+	makefiles, err := findMakefiles()
 	if err != nil {
-		log.Fatalf("failed to find Makefile: %v", err)
+		log.Fatalf("failed to find Makefiles: %v", err)
 	}
 
-	targets, err := extractTargets(makefilePath)
+	prefixedTargets, err := extractAllTargets(makefiles)
 	if err != nil {
 		log.Fatalf("failed to extract targets: %v", err)
 	}
 
-	target, err := selectTarget(targets)
+	selectedTarget, err := selectTarget(prefixedTargets)
 	if err != nil {
 		log.Fatalf("failed to select target: %v", err)
 	}
 
-	if err := executeTarget(target, regexps); err != nil {
+	if err := executeTarget(selectedTarget, regexps); err != nil {
 		log.Fatalf("failed to execute target: %v", err)
 	}
 }
@@ -126,52 +142,112 @@ func loadErrorRegexps() ([]ErrorRegexp, error) {
 	return regexps, nil
 }
 
-// findMakefile locates the first Makefile in the git repository
-func findMakefile() (string, error) {
+// findMakefiles locates all Makefiles in the git repository
+func findMakefiles() ([]string, error) {
 	makefiles, err := FindMakefiles()
 	if err != nil {
-		return "", fmt.Errorf("failed to find Makefiles: %w", err)
+		return nil, fmt.Errorf("failed to find Makefiles: %w", err)
 	}
 	if len(makefiles) == 0 {
-		return "", fmt.Errorf("no Makefiles found in repository")
+		return nil, fmt.Errorf("no Makefiles found in repository")
 	}
 	slog.Info("found Makefiles", "paths", makefiles)
-	return makefiles[0], nil
+	return makefiles, nil
 }
 
-// extractTargets reads and parses targets from the Makefile
-func extractTargets(makefilePath string) ([]string, error) {
-	makefileBytes, err := os.ReadFile(makefilePath)
-	if err != nil {
-		return nil, fmt.Errorf("could not read Makefile: %w", err)
+// extractAllTargets reads and parses targets from all Makefiles
+func extractAllTargets(makefiles []string) ([]PrefixedTarget, error) {
+	var allTargets []PrefixedTarget
+
+	for _, makefilePath := range makefiles {
+		makefileBytes, err := os.ReadFile(makefilePath)
+		if err != nil {
+			return nil, fmt.Errorf("could not read Makefile at %s: %w", makefilePath, err)
+		}
+
+		targets, err := ParseMakefile(string(makefileBytes))
+		if err != nil {
+			return nil, fmt.Errorf("could not parse Makefile at %s: %w", makefilePath, err)
+		}
+
+		// Determine the prefix for this Makefile
+		prefix := makefilePrefix(makefilePath)
+
+		// Create prefixed targets
+		for _, target := range targets {
+			allTargets = append(allTargets, PrefixedTarget{
+				Prefix: prefix,
+				Target: target,
+				Path:   makefilePath,
+			})
+		}
+
+		slog.Info("parsed Makefile", "path", makefilePath, "prefix", prefix, "targets", len(targets))
 	}
 
-	targets, err := ParseMakefile(string(makefileBytes))
-	if err != nil {
-		return nil, fmt.Errorf("could not parse Makefile targets: %w", err)
+	if len(allTargets) == 0 {
+		return nil, fmt.Errorf("no targets found in any Makefile")
 	}
-	
-	if len(targets) == 0 {
-		return nil, fmt.Errorf("no targets found in Makefile")
+
+	slog.Info("total targets found", "count", len(allTargets))
+	return allTargets, nil
+}
+
+// makefilePrefix determines the display prefix for a Makefile path
+func makefilePrefix(makefilePath string) string {
+	// If it's "Makefile" or "makefile" at root, use "/"
+	if makefilePath == "Makefile" || makefilePath == "makefile" {
+		return "/"
 	}
-	
-	slog.Info("parsed Makefile targets", "count", len(targets), "targets", targets)
-	return targets, nil
+
+	// Otherwise, use the directory name with trailing slash
+	dir := filepath.Dir(makefilePath)
+	if dir == "." {
+		return "/"
+	}
+	return dir + "/"
 }
 
 // selectTarget prompts the user to choose a target
-func selectTarget(targets []string) (string, error) {
-	target, err := selectItem(targets)
-	if err != nil {
-		return "", fmt.Errorf("could not select target: %w", err)
+func selectTarget(targets []PrefixedTarget) (PrefixedTarget, error) {
+	// Convert to display strings
+	displayStrings := make([]string, len(targets))
+	for i, target := range targets {
+		displayStrings[i] = target.Display()
 	}
-	slog.Info("selected target", "value", target)
-	return target, nil
+
+	selected, err := selectItem(displayStrings)
+	if err != nil {
+		return PrefixedTarget{}, fmt.Errorf("could not select target: %w", err)
+	}
+
+	// Find the matching PrefixedTarget
+	for _, target := range targets {
+		if target.Display() == selected {
+			slog.Info("selected target", "display", selected, "path", target.Path)
+			return target, nil
+		}
+	}
+
+	return PrefixedTarget{}, fmt.Errorf("could not find selected target: %s", selected)
 }
 
 // executeTarget runs the make command with the selected target
-func executeTarget(target string, regexps []ErrorRegexp) error {
-	result, err := Execute("make", target)
+func executeTarget(target PrefixedTarget, regexps []ErrorRegexp) error {
+	// Change to the directory containing the Makefile
+	makefileDir := filepath.Dir(target.Path)
+	
+	var result *ProcessResult
+	var err error
+
+	if makefileDir == "." {
+		// Execute from current directory
+		result, err = Execute("make", target.Target)
+	} else {
+		// Execute with -C flag to change directory
+		result, err = Execute("make", "-C", makefileDir, target.Target)
+	}
+
 	if err != nil {
 		return fmt.Errorf("could not execute command: %w", err)
 	}
@@ -184,7 +260,7 @@ func executeTarget(target string, regexps []ErrorRegexp) error {
 	if err := result.Cmd.Wait(); err != nil {
 		return fmt.Errorf("command failed: %w", err)
 	}
-	
+
 	return nil
 }
 
@@ -217,7 +293,7 @@ func Execute(program string, args ...string) (*ProcessResult, error) {
 
 	// Copy stdin to PTY and PTY to stdout
 	go io.Copy(ptmx, os.Stdin)
-	
+
 	// Create a tee reader for monitoring
 	teeReader := io.TeeReader(ptmx, os.Stdout)
 
@@ -368,7 +444,7 @@ func selectItem(options []string) (string, error) {
 	}
 
 	slog.Info("selecting item", "count", len(options))
-	
+
 	if fzfAvailable {
 		return selectUsingFzf(options)
 	}
