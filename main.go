@@ -22,7 +22,14 @@ import (
 //go:embed errorRegexps.json
 var errorRegexps []byte
 
-var fzfAvailable bool
+var (
+	fzfAvailable  bool
+	targetPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+:`)
+)
+
+// ============================================================================
+// Type Definitions
+// ============================================================================
 
 // ErrorRegexp represents a single error pattern with its capture group positions
 type ErrorRegexp struct {
@@ -34,6 +41,7 @@ type ErrorRegexp struct {
 	Message int     `json:"message"`
 }
 
+// Regexp wraps regexp.Regexp to provide custom JSON marshaling
 type Regexp struct {
 	*regexp.Regexp
 }
@@ -44,9 +52,7 @@ func (r *Regexp) UnmarshalText(b []byte) error {
 	if err != nil {
 		return err
 	}
-
 	r.Regexp = regex
-
 	return nil
 }
 
@@ -55,7 +61,6 @@ func (r *Regexp) MarshalText() ([]byte, error) {
 	if r.Regexp != nil {
 		return []byte(r.Regexp.String()), nil
 	}
-
 	return nil, nil
 }
 
@@ -66,53 +71,109 @@ type ProcessResult struct {
 	Defer  func()
 }
 
-// init function checks if fzf is installed and sets the fzfAvailable flag.
+// ============================================================================
+// Initialization
+// ============================================================================
+
+// init checks if fzf is installed and sets the fzfAvailable flag
 func init() {
-	// Try to execute 'fzf --version' to check if fzf is available in the system
-	_, err := exec.Command("fzf", "--version").Output()
-	if err == nil {
+	if _, err := exec.Command("fzf", "--version").Output(); err == nil {
 		fzfAvailable = true
-	} else {
-		fzfAvailable = false
 	}
 }
 
+// ============================================================================
+// Main Entry Point
+// ============================================================================
+
 func main() {
+	regexps, err := loadErrorRegexps()
+	if err != nil {
+		log.Fatalf("failed to load error regexps: %v", err)
+	}
+
+	makefilePath, err := findMakefile()
+	if err != nil {
+		log.Fatalf("failed to find Makefile: %v", err)
+	}
+
+	targets, err := extractTargets(makefilePath)
+	if err != nil {
+		log.Fatalf("failed to extract targets: %v", err)
+	}
+
+	target, err := selectTarget(targets)
+	if err != nil {
+		log.Fatalf("failed to select target: %v", err)
+	}
+
+	if err := executeTarget(target, regexps); err != nil {
+		log.Fatalf("failed to execute target: %v", err)
+	}
+}
+
+// ============================================================================
+// Workflow Functions
+// ============================================================================
+
+// loadErrorRegexps loads and parses error regex patterns from embedded JSON
+func loadErrorRegexps() ([]ErrorRegexp, error) {
 	var regexps []ErrorRegexp
 	if err := json.Unmarshal(errorRegexps, &regexps); err != nil {
-		log.Fatalf("could not unmarshal error regexps")
+		return nil, fmt.Errorf("could not unmarshal error regexps: %w", err)
 	}
-	slog.Info("regexps to be used", "amount", len(regexps), "value", regexps)
+	slog.Info("loaded error regexps", "count", len(regexps))
+	return regexps, nil
+}
 
+// findMakefile locates the first Makefile in the git repository
+func findMakefile() (string, error) {
 	makefiles, err := FindMakefiles()
 	if err != nil {
-		log.Fatalf("failed to find Makefiles")
+		return "", fmt.Errorf("failed to find Makefiles: %w", err)
 	}
 	if len(makefiles) == 0 {
-		log.Fatalf("no Makefiles were found")
+		return "", fmt.Errorf("no Makefiles found in repository")
 	}
-	slog.Info("Found makefiles", "paths", makefiles)
+	slog.Info("found Makefiles", "paths", makefiles)
+	return makefiles[0], nil
+}
 
-	makefileBytes, err := os.ReadFile(makefiles[0])
+// extractTargets reads and parses targets from the Makefile
+func extractTargets(makefilePath string) ([]string, error) {
+	makefileBytes, err := os.ReadFile(makefilePath)
 	if err != nil {
-		log.Fatalf("could not read Makefile")
+		return nil, fmt.Errorf("could not read Makefile: %w", err)
 	}
 
 	targets, err := ParseMakefile(string(makefileBytes))
 	if err != nil {
-		log.Fatalf("could not parse Makefile's targets")
+		return nil, fmt.Errorf("could not parse Makefile targets: %w", err)
 	}
-	slog.Info("parsed Makefile's targets", "targets", targets)
+	
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("no targets found in Makefile")
+	}
+	
+	slog.Info("parsed Makefile targets", "count", len(targets), "targets", targets)
+	return targets, nil
+}
 
+// selectTarget prompts the user to choose a target
+func selectTarget(targets []string) (string, error) {
 	target, err := selectItem(targets)
 	if err != nil {
-		log.Fatalf("could not select target")
+		return "", fmt.Errorf("could not select target: %w", err)
 	}
 	slog.Info("selected target", "value", target)
+	return target, nil
+}
 
+// executeTarget runs the make command with the selected target
+func executeTarget(target string, regexps []ErrorRegexp) error {
 	result, err := Execute("make", target)
 	if err != nil {
-		log.Fatalf("could not execute command: %v", err)
+		return fmt.Errorf("could not execute command: %w", err)
 	}
 	defer result.Defer()
 
@@ -120,51 +181,47 @@ func main() {
 	go MonitorForErrors(result.Output, regexps)
 
 	// Wait for the command to finish
-	result.Cmd.Wait()
+	if err := result.Cmd.Wait(); err != nil {
+		return fmt.Errorf("command failed: %w", err)
+	}
+	
+	return nil
 }
 
-// Execute starts a command with a PTY and returns the command object and output reader.
+// ============================================================================
+// Command Execution
+// ============================================================================
+
+// Execute starts a command with a PTY and returns the command object and output reader
 func Execute(program string, args ...string) (*ProcessResult, error) {
 	cmd := exec.Command(program, args...)
 
 	// Start the command with a PTY
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to start PTY: %v\n", err)
+		return nil, fmt.Errorf("failed to start PTY: %w", err)
+	}
+
+	// Set up terminal resize handling
+	if err := setupTerminalResize(ptmx); err != nil {
+		ptmx.Close()
 		return nil, err
 	}
 
-	// Handle terminal resize signals
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGWINCH)
-	go func() {
-		for range ch {
-			if err := pty.InheritSize(os.Stdin, ptmx); err != nil {
-				fmt.Fprintf(os.Stderr, "Error resizing PTY: %v\n", err)
-			}
-		}
-	}()
-	ch <- syscall.SIGWINCH // Initial resize
-
-	// Set stdin in raw mode so we can pass through special keys
+	// Set stdin in raw mode for special key passthrough
 	oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to set raw mode: %v\n", err)
-		return nil, err
+		ptmx.Close()
+		return nil, fmt.Errorf("failed to set raw mode: %w", err)
 	}
 
 	// Copy stdin to PTY and PTY to stdout
-	go func() {
-		io.Copy(ptmx, os.Stdin)
-	}()
+	go io.Copy(ptmx, os.Stdin)
 	
 	// Create a tee reader for monitoring
 	teeReader := io.TeeReader(ptmx, os.Stdout)
 
-	defer_func := func() {
-		// Wait for command to finish
-		cmd.Wait()
-		
+	deferFunc := func() {
 		term.Restore(int(os.Stdin.Fd()), oldState)
 		ptmx.Close()
 	}
@@ -172,9 +229,28 @@ func Execute(program string, args ...string) (*ProcessResult, error) {
 	return &ProcessResult{
 		Cmd:    cmd,
 		Output: teeReader,
-		Defer:  defer_func,
+		Defer:  deferFunc,
 	}, nil
 }
+
+// setupTerminalResize handles terminal resize signals
+func setupTerminalResize(ptmx *os.File) error {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGWINCH)
+	go func() {
+		for range ch {
+			if err := pty.InheritSize(os.Stdin, ptmx); err != nil {
+				slog.Error("error resizing PTY", "error", err)
+			}
+		}
+	}()
+	ch <- syscall.SIGWINCH // Initial resize
+	return nil
+}
+
+// ============================================================================
+// Error Monitoring
+// ============================================================================
 
 // MonitorForErrors reads lines from the reader and checks them against error patterns
 func MonitorForErrors(reader io.Reader, regexps []ErrorRegexp) {
@@ -203,26 +279,20 @@ func checkLineForErrors(line string, regexps []ErrorRegexp) {
 
 // logError logs the matched error with extracted information
 func logError(errRegex ErrorRegexp, matches []string) {
-	attrs := []any{
-		"pattern", errRegex.Title,
-	}
+	attrs := []any{"pattern", errRegex.Title}
 
-	// Extract path if specified
 	if errRegex.Path > 0 && errRegex.Path < len(matches) {
 		attrs = append(attrs, "path", matches[errRegex.Path])
 	}
 
-	// Extract line number if specified
 	if errRegex.Line > 0 && errRegex.Line < len(matches) {
 		attrs = append(attrs, "line", matches[errRegex.Line])
 	}
 
-	// Extract column if specified
 	if errRegex.Col > 0 && errRegex.Col < len(matches) {
 		attrs = append(attrs, "col", matches[errRegex.Col])
 	}
 
-	// Extract message if specified
 	if errRegex.Message > 0 && errRegex.Message < len(matches) {
 		attrs = append(attrs, "message", matches[errRegex.Message])
 	}
@@ -230,6 +300,11 @@ func logError(errRegex ErrorRegexp, matches []string) {
 	slog.Info("error pattern detected", attrs...)
 }
 
+// ============================================================================
+// Makefile Operations
+// ============================================================================
+
+// FindMakefiles searches for all Makefiles in the git repository
 func FindMakefiles() ([]string, error) {
 	cmd := exec.Command("git", "ls-files")
 	output, err := cmd.CombinedOutput()
@@ -240,7 +315,8 @@ func FindMakefiles() ([]string, error) {
 	var makefiles []string
 	lines := strings.Split(string(output), "\n")
 	for _, line := range lines {
-		if strings.HasSuffix(strings.ToLower(line), "makefile") {
+		line = strings.TrimSpace(line)
+		if line != "" && strings.HasSuffix(strings.ToLower(line), "makefile") {
 			makefiles = append(makefiles, line)
 		}
 	}
@@ -248,64 +324,71 @@ func FindMakefiles() ([]string, error) {
 	return makefiles, nil
 }
 
-var targetPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+:`)
-
+// ParseMakefile extracts all targets from Makefile contents
 func ParseMakefile(contents string) ([]string, error) {
 	var targets []string
 
-	// Read through the lines of the Makefile content
 	scanner := bufio.NewScanner(strings.NewReader(contents))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 
-		// Skip empty lines and lines starting with comments
+		// Skip empty lines and comments
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 
 		// Check if the line matches the pattern for a target
 		if targetPattern.MatchString(line) {
-			// Extract the target name (before the colon)
 			target := strings.Split(line, ":")[0]
+			target = strings.TrimSpace(target)
 			targets = append(targets, target)
 		}
 	}
 
-	// Check for any scanning error
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error reading Makefile content: %v", err)
+		return nil, fmt.Errorf("error reading Makefile content: %w", err)
 	}
 
 	return targets, nil
 }
 
-// selectItem provides a way to select an item from a list of strings.
+// ============================================================================
+// User Selection
+// ============================================================================
+
+// selectItem provides a way to select an item from a list of strings
 func selectItem(options []string) (string, error) {
-	slog.Info("selecting item", "options", options)
-	// If fzf is available, use fzf for selection
+	if len(options) == 0 {
+		return "", fmt.Errorf("no options available")
+	}
+
+	if len(options) == 1 {
+		slog.Info("only one option available, auto-selecting", "option", options[0])
+		return options[0], nil
+	}
+
+	slog.Info("selecting item", "count", len(options))
+	
 	if fzfAvailable {
 		return selectUsingFzf(options)
 	}
 
-	// If fzf is not available, fall back to a simple numeric selection
 	return selectUsingInput(options)
 }
 
+// selectUsingFzf uses fzf for interactive selection
 func selectUsingFzf(options []string) (string, error) {
-	// Join the options into a single string with each option on a new line
 	optionsStr := strings.Join(options, "\n")
 
-	// Use fzf to allow the user to select an option
 	cmd := exec.Command("fzf", "--height=40%", "--ansi", "--preview", "echo {1}")
 	cmd.Stdin = strings.NewReader(optionsStr)
+	cmd.Stderr = os.Stderr // Show fzf interface
 
-	// Get the output from fzf (selected option)
-	output, err := cmd.CombinedOutput()
+	output, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("fzf failed: %v", err)
+		return "", fmt.Errorf("fzf selection failed: %w", err)
 	}
 
-	// Return the selected option
 	selected := strings.TrimSpace(string(output))
 	if selected == "" {
 		return "", fmt.Errorf("no selection made")
@@ -314,33 +397,29 @@ func selectUsingFzf(options []string) (string, error) {
 	return selected, nil
 }
 
-// selectUsingInput provides a basic selection by asking for user input
+// selectUsingInput provides a basic numbered selection
 func selectUsingInput(options []string) (string, error) {
-	fmt.Println("Please select an option:")
-
-	// Print options with numbers
+	fmt.Println("\nPlease select an option:")
 	for i, option := range options {
-		fmt.Printf("%d. %s\n", i+1, option)
+		fmt.Printf("  %d. %s\n", i+1, option)
 	}
 
-	// Read user input
 	reader := bufio.NewReader(os.Stdin)
-	fmt.Print("Enter the number of your selection: ")
+	fmt.Print("\nEnter the number of your selection: ")
 
-	// Get the input and trim any surrounding whitespace
 	input, err := reader.ReadString('\n')
 	if err != nil {
-		return "", fmt.Errorf("error reading input: %v", err)
+		return "", fmt.Errorf("error reading input: %w", err)
 	}
 	input = strings.TrimSpace(input)
 
-	// Convert input to an integer
 	var choice int
-	fmt.Sscanf(input, "%d", &choice)
+	if _, err := fmt.Sscanf(input, "%d", &choice); err != nil {
+		return "", fmt.Errorf("invalid input: must be a number")
+	}
 
-	// Validate the input
 	if choice < 1 || choice > len(options) {
-		return "", fmt.Errorf("invalid selection")
+		return "", fmt.Errorf("invalid selection: must be between 1 and %d", len(options))
 	}
 
 	return options[choice-1], nil
